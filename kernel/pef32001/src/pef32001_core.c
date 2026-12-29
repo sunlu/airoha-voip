@@ -189,6 +189,8 @@ static int pef_hw_init(struct slic_chip *slic)
 	return 0;
 }
 
+static void pef_remove(struct slic_chip *slic);
+
 static int pef_probe(struct slic_chip *slic)
 {
 	struct platform_device *pdev = to_platform_device(slic->dev);
