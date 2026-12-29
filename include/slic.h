@@ -101,6 +101,8 @@ struct slic_chip {
 	bool hook_changed;
 	bool dtmf_want;
 	bool dtmf_on;
+	bool pef_cmd_err_ack;
+	bool pef_ring_trip;
 	bool ringing;
 	bool ring_on;
 	bool calib_done;

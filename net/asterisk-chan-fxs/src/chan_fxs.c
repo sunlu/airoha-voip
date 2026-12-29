@@ -150,6 +150,21 @@ static void apply_echo_cancellation(struct fxs_pvt *p, int enable)
 			  enable, strerror(errno));
 }
 
+/*
+ * ALC/autogain tracks speech level; suspend it while the subscriber is
+ * dialling so the reflected dial tone does not pull the gain down and bury
+ * the DTMF digits.  Backends without ALC return -EOPNOTSUPP.
+ */
+static void apply_alc(struct fxs_pvt *p, int enable)
+{
+	int value = !!enable;
+	int ret = ioctl(p->ctl_fd, FXS_IOC_SET_ALC, &value);
+
+	if (ret < 0 && errno != EOPNOTSUPP)
+		ast_debug(3, "FXS: cannot apply alc=%d: %s\n",
+			  enable, strerror(errno));
+}
+
 static void add_dialtone_notch(struct fxs_pvt *p, unsigned int freq)
 {
 	struct fxs_notch *notch;
@@ -321,6 +336,7 @@ static int fxs_start_audio(struct ast_channel *chan)
 	/* fxs-core starts streaming and pre-fills TX silence on open. */
 	p->audio_active = 1;
 	__atomic_store_n(&p->audio_chan, chan, __ATOMIC_RELEASE);
+	apply_alc(p, !__atomic_load_n(&p->dialing, __ATOMIC_RELAXED));
 	p->rx_filled = 0;
 	p->dtmf_held = 0;
 	p->dtmf_pending = 0;
@@ -463,6 +479,7 @@ static void fxs_start_outgoing(struct fxs_pvt *p)
 	p->owner = chan;
 	__atomic_store_n(&p->dialing, 1, __ATOMIC_RELAXED);
 	__atomic_store_n(&p->collecting, 1, __ATOMIC_RELAXED);
+	apply_alc(p, 0);
 	ast_mutex_unlock(&p->lock);
 
 	if (fxs_start_audio(chan)) {
@@ -516,6 +533,7 @@ static void *fxs_monitor_thread(void *data)
 				dtmf_enqueue_locked(p, (char)ev.value);
 			/* The SLIC already decoded the digit; drop the tone notch. */
 			__atomic_store_n(&p->dialing, 0, __ATOMIC_RELAXED);
+			apply_alc(p, 1);
 			ast_mutex_unlock(&p->lock);
 			continue;
 		}
@@ -664,6 +682,7 @@ static int fxs_hangup(struct ast_channel *chan)
 		p->owner = NULL;
 		__atomic_store_n(&p->dialing, 0, __ATOMIC_RELAXED);
 		__atomic_store_n(&p->collecting, 0, __ATOMIC_RELAXED);
+		apply_alc(p, 1);
 		p->incoming_ringing = 0;
 		__atomic_store_n(&p->early_media, 0, __ATOMIC_RELEASE);
 		/*
@@ -764,6 +783,7 @@ static struct ast_frame *fxs_read(struct ast_channel *chan)
 				if (p->dtmf_pending_count >= 2 && p->dtmf_gap >= 1) {
 					ast_verb(3, "FXS: DTMF custom '%c'\n", digit);
 					__atomic_store_n(&p->dialing, 0, __ATOMIC_RELAXED);
+					apply_alc(p, 1);
 					p->dtmf_held = digit;
 					p->dtmf_gap = 0;
 					p->dtmf_pending = 0;
@@ -897,6 +917,7 @@ static int fxs_indicate(struct ast_channel *chan, int cond,
 		if (p) {
 			__atomic_store_n(&p->dialing, 0, __ATOMIC_RELAXED);
 			__atomic_store_n(&p->collecting, 0, __ATOMIC_RELAXED);
+			apply_alc(p, 1);
 		}
 		return 0;
 	case AST_CONTROL_HANGUP:
@@ -906,6 +927,7 @@ static int fxs_indicate(struct ast_channel *chan, int cond,
 		if (p) {
 			__atomic_store_n(&p->dialing, 0, __ATOMIC_RELAXED);
 			__atomic_store_n(&p->collecting, 0, __ATOMIC_RELAXED);
+			apply_alc(p, 1);
 		}
 		return 0;
 	default:

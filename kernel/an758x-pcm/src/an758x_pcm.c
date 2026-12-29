@@ -60,6 +60,7 @@
 #include <linux/mfd/syscon.h>
 #include <linux/regmap.h>
 #include <linux/log2.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -152,6 +153,16 @@ struct an758x_pcm_desc {
 	u32 buf_addr;
 };
 
+struct an758x_pcm_alc {
+	s8 cur_gain_half_db;
+	s32 cur_mult;
+	u32 last_sum[8];
+	u32 last_avg_sum[8];
+	u8 sum_idx;
+	u8 avg_count;
+	u8 noise_flag;
+};
+
 struct an758x_pcm {
 	struct device *dev;
 	void __iomem *base;
@@ -183,6 +194,10 @@ struct an758x_pcm {
 	struct oslec_state *lec;
 	bool lec_active;
 	s16 tx_desc_ref[PCM_DESC_COUNT][PCM_SAMPLE_SIZE];
+
+	/* RX automatic level control and noise gate. */
+	struct an758x_pcm_alc alc;
+	bool alc_suspended;
 
 	u8 last_rx[PCM_CHANNELS][PCM_FRAME_SIZE];
 	u32 rx_peak[PCM_CHANNELS];
@@ -227,6 +242,39 @@ static int big_endian_samples = -1;
 module_param(big_endian_samples, int, 0644);
 MODULE_PARM_DESC(big_endian_samples,
 		 "DXS/PEF32001 PCM packing: RX byte-swap and TX sample-pair swap (-1: auto/DT, 0: off, 1: on)");
+
+static bool alc_enable;
+module_param(alc_enable, bool, 0644);
+MODULE_PARM_DESC(alc_enable,
+		 "Enable vendor-derived RX Automatic Level Control and noise gate (default: off)");
+
+static bool alc_noise_gate = true;
+module_param(alc_noise_gate, bool, 0644);
+MODULE_PARM_DESC(alc_noise_gate, "Attenuate baseline analog line hiss when idle");
+
+static int alc_ref_gain = 24;
+module_param(alc_ref_gain, int, 0644);
+MODULE_PARM_DESC(alc_ref_gain, "Target speech dB index for ALC (default 24)");
+
+static int alc_noise_thresh = 40;
+module_param(alc_noise_thresh, int, 0644);
+MODULE_PARM_DESC(alc_noise_thresh, "Noise floor threshold dB index (default 40)");
+
+static int alc_speech_thresh = 35;
+module_param(alc_speech_thresh, int, 0644);
+MODULE_PARM_DESC(alc_speech_thresh, "Speech activity threshold dB index (default 35)");
+
+static int alc_delta_thresh = 2;
+module_param(alc_delta_thresh, int, 0644);
+MODULE_PARM_DESC(alc_delta_thresh, "ALC hysteresis deadband in dB (default 2)");
+
+static int alc_up_shift = 1;
+module_param(alc_up_shift, int, 0644);
+MODULE_PARM_DESC(alc_up_shift, "ALC max upward gain step in dB (default 1)");
+
+static int alc_down_shift = 2;
+module_param(alc_down_shift, int, 0644);
+MODULE_PARM_DESC(alc_down_shift, "ALC max downward gain step in dB (default 2)");
 
 static inline struct an758x_pcm_desc *pcm_tx_desc(struct an758x_pcm *pcm, int i)
 {
@@ -304,6 +352,165 @@ static void pcm_lec_free(struct an758x_pcm *pcm)
 		pcm->lec = NULL;
 	}
 	pcm->lec_active = false;
+}
+
+/*
+ * MediaTek / EcoNet VoIP Auto Level Control (ALC) tables, ported from the
+ * reference en75xx_pcm.c (extracted from stock fxs3_silicon_si32192.ko).
+ * attenTable_4db: coarse 4.0 dB steps, entry [5] = 3276 (0 dB).
+ * attenTable_05db: fine 0.5 dB steps.
+ * alc_energy_table: L1 norm energy index table for 80 samples of 16-bit PCM.
+ */
+static const u16 alc_atten_4db[19] = {
+	0x7fff, 0x50c2, 0x32f4, 0x2026, 0x1449, 0x0ccc, 0x0813, 0x0518,
+	0x0337, 0x0207, 0x0147, 0x00ce, 0x0082, 0x0052, 0x0033, 0x0020,
+	0x0014, 0x000d, 0x0008,
+};
+
+static const u16 alc_atten_05db[7] = {
+	0x78d6, 0x7213, 0x6bb1, 0x65ab, 0x5ffb, 0x5a9d, 0x558b,
+};
+
+static const u32 alc_energy_table[60] = {
+	2621360, 2200000, 1820000, 1630000, 1400000, 1150000, 1050000,  970000,
+	 850000,  770000,  680000,  615000,  530000,  480000,  420000,  380000,
+	 335000,  305000,  270000,  240000,  210000,  190000,  170000,  150000,
+	 139000,  120000,  110000,   97000,   85000,   76000,   69000,   60000,
+	  54000,   48000,   42000,   38000,   34000,   30000,   26000,   23000,
+	  21000,   18000,   16500,   15000,   13500,   12200,   10600,    9800,
+	   9000,    8200,    7300,    6500,    5800,    5200,    4600,    4150,
+	   3650,    3300,    2930,    2590,
+};
+
+static inline u32 pcm_alc_energy(const s16 *samples, unsigned int n)
+{
+	u32 sum = 0;
+	unsigned int i;
+
+	for (i = 0; i < n; i++) {
+		s32 v = samples[i];
+
+		sum += (v < 0) ? -v : v;
+	}
+	return sum;
+}
+
+static inline int pcm_alc_energy_to_db(u32 energy)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(alc_energy_table); i++)
+		if (energy >= alc_energy_table[i])
+			return i + 1;
+	return 61;
+}
+
+static inline s32 pcm_alc_multiplier(int gain_half_db)
+{
+	int g = clamp_val(gain_half_db, -40, 40);
+	int idx = 40 - g;	/* 0 = +20 dB, 40 = 0 dB, 80 = -20 dB */
+	int coarse = idx >> 3;
+	int fine = idx & 7;
+
+	if (fine == 0)
+		return (s32)alc_atten_4db[coarse];
+	return ((s32)alc_atten_05db[fine - 1] * (s32)alc_atten_4db[coarse]) / 32767;
+}
+
+static void pcm_alc_reset(struct an758x_pcm_alc *alc)
+{
+	alc->cur_gain_half_db = 0;
+	alc->cur_mult = 3276;
+	alc->sum_idx = 0;
+	alc->avg_count = 0;
+	alc->noise_flag = 0;
+	memset(alc->last_sum, 0, sizeof(alc->last_sum));
+	memset(alc->last_avg_sum, 0, sizeof(alc->last_avg_sum));
+}
+
+static bool pcm_alc_active(const struct an758x_pcm *pcm)
+{
+	return READ_ONCE(alc_enable) && !READ_ONCE(pcm->alc_suspended);
+}
+
+static void pcm_alc_autogain(struct an758x_pcm *pcm, s16 *samples,
+			     unsigned int num_samples)
+{
+	struct an758x_pcm_alc *alc = &pcm->alc;
+	u32 energy;
+	int cur_db, deadband = clamp_val(READ_ONCE(alc_delta_thresh), 0, 40);
+	int i;
+
+	if (!pcm_alc_active(pcm))
+		return;
+
+	energy = pcm_alc_energy(samples, num_samples);
+	cur_db = pcm_alc_energy_to_db(energy);
+
+	if (cur_db > READ_ONCE(alc_noise_thresh) &&
+	    cur_db > READ_ONCE(alc_speech_thresh)) {
+		/* Idle / silent: freeze adaptation so line hiss is not amplified. */
+		alc->noise_flag = 1;
+	} else {
+		alc->noise_flag = 0;
+		alc->last_sum[alc->sum_idx] = energy;
+		alc->sum_idx = (alc->sum_idx + 1) & 7;
+
+		if (alc->sum_idx == 0) {
+			u32 sum8 = 0, avg_energy = 0;
+			int avg_db, diff;
+
+			for (i = 0; i < 8; i++)
+				sum8 += alc->last_sum[i] >> 3;
+
+			for (i = 7; i > 0; i--)
+				alc->last_avg_sum[i] = alc->last_avg_sum[i - 1];
+			alc->last_avg_sum[0] = sum8;
+			if (alc->avg_count < 8)
+				alc->avg_count++;
+			for (i = 0; i < alc->avg_count; i++)
+				avg_energy += alc->last_avg_sum[i];
+			avg_energy /= alc->avg_count;
+
+			avg_db = pcm_alc_energy_to_db(avg_energy);
+			diff = 2 * (avg_db - clamp_val(READ_ONCE(alc_ref_gain), 1, 61)) -
+			       alc->cur_gain_half_db;
+
+			if (diff > deadband) {
+				int step = clamp_val(READ_ONCE(alc_up_shift), 0, 20);
+
+				if (diff > deadband + 4)
+					alc->cur_gain_half_db += min(diff, step * 2);
+				else
+					alc->cur_gain_half_db += min(diff, step);
+			} else if (diff < -deadband) {
+				int step = clamp_val(READ_ONCE(alc_down_shift), 0, 20);
+
+				if (diff < -(deadband + 4))
+					alc->cur_gain_half_db -= min(-diff, step * 2);
+				else
+					alc->cur_gain_half_db -= min(-diff, step);
+			}
+			alc->cur_gain_half_db = clamp_val(alc->cur_gain_half_db, -40, 40);
+			alc->cur_mult = pcm_alc_multiplier(alc->cur_gain_half_db);
+		}
+	}
+
+	if (alc->noise_flag) {
+		s32 mult = READ_ONCE(alc_noise_gate) ? ((3276 * 5) / 10) : 3276;
+
+		for (i = 0; i < num_samples; i++) {
+			s32 val = ((s32)samples[i] * mult) / 3276;
+
+			samples[i] = clamp_val(val, -32768, 32767);
+		}
+	} else {
+		for (i = 0; i < num_samples; i++) {
+			s32 val = ((s32)samples[i] * alc->cur_mult) / 3276;
+
+			samples[i] = clamp_val(val, -32768, 32767);
+		}
+	}
 }
 
 static void pcm_desc_init(struct an758x_pcm *pcm)
@@ -471,6 +678,8 @@ static void pcm_process(struct an758x_pcm *pcm)
 							   base + i * 2);
 				}
 			}
+			pcm_alc_autogain(pcm, (s16 *)(frame + PCM_CH_OFFSET),
+					 PCM_SAMPLE_SIZE);
 
 			pcm->rx_done++;
 			if (kfifo_avail(&pcm->rx_fifo) < PCM_FRAME_SIZE) {
@@ -619,6 +828,7 @@ static int pcm_start_stream(struct an758x_pcm *pcm, bool tone)
 	kfifo_reset(&pcm->tx_fifo);
 	kfifo_reset(&pcm->rx_fifo);
 	memset(pcm->tx_desc_ref, 0, sizeof(pcm->tx_desc_ref));
+	pcm_alc_reset(&pcm->alc);
 
 	/*
 	 * Keep a 40 ms reservoir in front of the 10 ms DMA consumer.  Asterisk
@@ -921,6 +1131,7 @@ static int pcm_dev_open(struct inode *inode, struct file *file)
 		return ret;
 	}
 	memset(pcm->tx_desc_ref, 0, sizeof(pcm->tx_desc_ref));
+	pcm_alc_reset(&pcm->alc);
 	if (pcm->lec)
 		oslec_flush(pcm->lec);
 	pcm_start(pcm, char_loopback, char_loopback);
@@ -1071,6 +1282,17 @@ int an758x_pcm_fxs_set_echo_cancel(bool on)
 }
 EXPORT_SYMBOL_GPL(an758x_pcm_fxs_set_echo_cancel);
 
+int an758x_pcm_fxs_set_alc(bool on)
+{
+	struct an758x_pcm *pcm = pcm_dbg;
+
+	if (!pcm)
+		return -ENODEV;
+	WRITE_ONCE(pcm->alc_suspended, !on);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(an758x_pcm_fxs_set_alc);
+
 static ssize_t pcm_proc_read(struct file *file, char __user *ubuf,
 			     size_t count, loff_t *ppos)
 {
@@ -1187,11 +1409,12 @@ static int an758x_pcm_probe(struct platform_device *pdev)
 		dev_warn(&pdev->dev, "failed to register SLIC PCM provider\n");
 	proc_create(DRV_NAME, 0644, NULL, &pcm_proc_ops);
 	dev_info(&pdev->dev,
-		 "AN758x PCM ready for fxs-core, irq=%d, refill=%s, OSLEC=%s, DXS packing=%s\n",
+		 "AN758x PCM ready for fxs-core, irq=%d, refill=%s, OSLEC=%s, DXS packing=%s, ALC=%s\n",
 		 pcm->irq,
 		 pcm->irq >= 0 ? "irq" : "kthread-poll",
 		 READ_ONCE(lec_enable) ? "on" : "off",
-		 pcm_use_big_endian(pcm) ? "on" : "off");
+		 pcm_use_big_endian(pcm) ? "on" : "off",
+		 READ_ONCE(alc_enable) ? "on" : "off");
 	return 0;
 }
 

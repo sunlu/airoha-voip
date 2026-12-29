@@ -50,6 +50,11 @@ static int an758x_pcm_set_echo_cancel(struct fxs_line *line, bool on)
 	return an758x_pcm_fxs_set_echo_cancel(on);
 }
 
+static int an758x_pcm_set_alc(struct fxs_line *line, bool on)
+{
+	return an758x_pcm_fxs_set_alc(on);
+}
+
 static const struct fxs_pcm_ops an758x_pcm_ops = {
 	.open		= an758x_pcm_open,
 	.close		= an758x_pcm_close,
@@ -57,6 +62,7 @@ static const struct fxs_pcm_ops an758x_pcm_ops = {
 	.write		= an758x_pcm_write,
 	.poll		= an758x_pcm_poll,
 	.set_echo_cancel = an758x_pcm_set_echo_cancel,
+	.set_alc	= an758x_pcm_set_alc,
 };
 
 static char *line_name = "line1";

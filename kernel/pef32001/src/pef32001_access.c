@@ -198,6 +198,9 @@ static int pef_outbox_drain(struct slic_chip *slic, u32 *words,
 		if (ret)
 			return ret;
 
+		/* The high byte counts 16-bit words and must be even. */
+		if ((len >> 8) & 1)
+			return -EIO;
 		nbytes = ((len >> 8) & 0xff) * 2;
 		if (!nbytes)
 			break;

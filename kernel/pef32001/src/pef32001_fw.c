@@ -89,6 +89,9 @@ static int pef_fw_image(const u8 *fw, size_t fw_len, int img,
 	if (hdr[0] != 0xd0000001 || hdr[2] != 0x44585346)
 		return -EINVAL;
 
+	if (hdr[1] > fw_len - 0x2c)
+		return -EINVAL;
+
 	switch (img) {
 	case 0:
 		rel = hdr[5];
@@ -97,10 +100,20 @@ static int pef_fw_image(const u8 *fw, size_t fw_len, int img,
 	case 1:
 		rel = hdr[7];
 		sz = hdr[8];
+		/*
+		 * v1.2 images end with a delimiter and a 20-byte footer.
+		 * Vendor DXS_DwldFirmwareSelect() downloads 6 * 4 bytes less.
+		 */
+		if (sz <= 24)
+			return -EINVAL;
+		sz -= 24;
 		break;
 	case 2:
 		rel = hdr[9];
 		sz = hdr[10];
+		if (sz <= 24)
+			return -EINVAL;
+		sz -= 24;
 		break;
 	default:
 		return -EINVAL;

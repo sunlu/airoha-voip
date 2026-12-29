@@ -196,6 +196,9 @@ static int pef_probe(struct slic_chip *slic)
 
 	slic->irq = -1;
 	slic->irq_gpio = -1;
+	INIT_DELAYED_WORK(&slic->ring_work, pef_ring_work);
+	INIT_WORK(&slic->dtmf_work, pef_dtmf_work);
+
 	slic->pef_reset = devm_gpiod_get_optional(&pdev->dev, "reset",
 						  GPIOD_OUT_HIGH);
 	if (IS_ERR(slic->pef_reset))
@@ -216,24 +219,11 @@ static int pef_probe(struct slic_chip *slic)
 	if (slic->pef_reset_ms > 500)
 		slic->pef_reset_ms = 500;
 
-	ret = pef_hw_init(slic);
-	if (ret)
-		return ret;
-
-	INIT_DELAYED_WORK(&slic->ring_work, pef_ring_work);
-	INIT_WORK(&slic->dtmf_work, pef_dtmf_work);
-	slic->pef_ready = true;
-
 	/*
-	 * The SLIC INT line is a plain active-low GPIO: it stays low while
-	 * an outbox message is pending and returns high once the mailbox has
-	 * been read.  Use a falling-edge threaded IRQ so the CSI transaction
-	 * runs in process context; the line is still low while the thread
-	 * runs, so it cannot retrigger until the mailbox is drained.
+	 * Resolve and request the INT GPIO before touching the chip.  A
+	 * -EPROBE_DEFER here must not leave a reset, reflashed SLIC behind.
 	 */
 	if (use_slic_irq) {
-		int irq;
-
 		slic->irq_gpio = of_get_named_gpio(pdev->dev.of_node,
 						   "int-gpios", 0);
 		if (slic->irq_gpio == -EPROBE_DEFER)
@@ -244,6 +234,8 @@ static int pef_probe(struct slic_chip *slic)
 		if (slic->irq_gpio >= 0) {
 			ret = gpio_request_one(slic->irq_gpio, GPIOF_IN,
 					       "pef32001-int");
+			if (ret == -EPROBE_DEFER)
+				return -EPROBE_DEFER;
 			if (!ret && int_pull_bit >= 0) {
 				struct regmap *scu;
 
@@ -262,30 +254,52 @@ static int pef_probe(struct slic_chip *slic)
 					 "PEF32001 INT GPIO %d busy (%d)\n",
 					 slic->irq_gpio, ret);
 				slic->irq_gpio = -1;
+			}
+		}
+	}
+
+	ret = pef_hw_init(slic);
+	if (ret) {
+		if (slic->irq_gpio >= 0) {
+			gpio_free(slic->irq_gpio);
+			slic->irq_gpio = -1;
+		}
+		return ret;
+	}
+
+	slic->pef_ready = true;
+	if (slic->pef_cmd_err_ack || slic->pef_ring_trip)
+		schedule_work(&slic->dtmf_work);
+
+	/*
+	 * The SLIC INT line is a plain active-low GPIO: it stays low while
+	 * an outbox message is pending and returns high once the mailbox has
+	 * been read.  Use a falling-edge threaded IRQ so the CSI transaction
+	 * runs in process context; the line is still low while the thread
+	 * runs, so it cannot retrigger until the mailbox is drained.
+	 */
+	if (slic->irq_gpio >= 0) {
+		int irq = gpio_to_irq(slic->irq_gpio);
+
+		if (irq < 0) {
+			dev_warn(slic->dev,
+				 "PEF32001 INT GPIO %d has no IRQ\n",
+				 slic->irq_gpio);
+		} else {
+			ret = request_threaded_irq(irq, NULL,
+					pef_gpio_irq_thread,
+					IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
+					"pef32001", slic);
+			if (ret) {
+				dev_warn(slic->dev,
+					 "PEF32001 INT IRQ %d failed (%d); polling\n",
+					 irq, ret);
 			} else {
-				irq = gpio_to_irq(slic->irq_gpio);
-				if (irq < 0) {
-					dev_warn(slic->dev,
-						 "PEF32001 INT GPIO %d has no IRQ\n",
-						 slic->irq_gpio);
-				} else {
-					ret = request_threaded_irq(irq, NULL,
-							pef_gpio_irq_thread,
-							IRQF_TRIGGER_FALLING |
-							IRQF_ONESHOT,
-							"pef32001", slic);
-					if (ret) {
-						dev_warn(slic->dev,
-							 "PEF32001 INT IRQ %d failed (%d); polling\n",
-							 irq, ret);
-					} else {
-						slic->irq = irq;
-						slic->irq_driven = true;
-						dev_info(slic->dev,
-							 "PEF32001 events on INT GPIO %d IRQ %d\n",
-							 slic->irq_gpio, irq);
-					}
-				}
+				slic->irq = irq;
+				slic->irq_driven = true;
+				dev_info(slic->dev,
+					 "PEF32001 events on INT GPIO %d IRQ %d\n",
+					 slic->irq_gpio, irq);
 			}
 		}
 	}
@@ -295,10 +309,14 @@ static int pef_probe(struct slic_chip *slic)
 		if (ret) {
 			dev_err(slic->dev,
 				"PEF32001 poll thread failed: %d\n", ret);
+			pef_remove(slic);
 			return ret;
 		}
 		dev_info(slic->dev, "PEF32001 polling every %u ms\n",
 			 pef_hook_tick_ms ?: 1);
+	} else {
+		/* Drain anything that was already pending on the level line. */
+		pef_service(slic);
 	}
 
 	dev_info(slic->dev, "PEF32001 ready on CSI1\n");

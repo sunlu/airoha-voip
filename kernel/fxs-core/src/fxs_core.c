@@ -519,6 +519,18 @@ static int fxs_set_echo_cancel(struct fxs_line *line, unsigned long arg)
 	return line->pcm->set_echo_cancel(line, !!val);
 }
 
+static int fxs_set_alc(struct fxs_line *line, unsigned long arg)
+{
+	int val;
+
+	if (get_user(val, (int __user *)arg))
+		return -EFAULT;
+	if (!line->pcm || !line->pcm->set_alc)
+		return -EOPNOTSUPP;
+
+	return line->pcm->set_alc(line, !!val);
+}
+
 static int fxs_do_ioctl(struct fxs_line *line, unsigned int cmd,
 			unsigned long arg, bool control)
 {
@@ -559,6 +571,10 @@ static int fxs_do_ioctl(struct fxs_line *line, unsigned int cmd,
 		if (!control)
 			return -ENOTTY;
 		return fxs_set_echo_cancel(line, arg);
+	case FXS_IOC_SET_ALC:
+		if (!control)
+			return -ENOTTY;
+		return fxs_set_alc(line, arg);
 	default:
 		return -ENOTTY;
 	}

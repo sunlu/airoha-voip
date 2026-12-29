@@ -15,5 +15,6 @@ ssize_t an758x_pcm_fxs_write(struct file *file, const char __user *buf,
 			     size_t count, loff_t *ppos);
 __poll_t an758x_pcm_fxs_poll(struct file *file, poll_table *wait);
 int an758x_pcm_fxs_set_echo_cancel(bool on);
+int an758x_pcm_fxs_set_alc(bool on);
 
 #endif /* _AN758X_PCM_H */

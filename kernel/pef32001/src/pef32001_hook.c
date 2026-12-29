@@ -34,12 +34,43 @@ static u8 pef_dtmf_ascii(u8 fw)
  * inline re-enters the outbox scan (pef_cmd_write -> pef_drain_outbox),
  * which can turn a stray 0x24 reply into a hook event.  Defer it.
  */
+static void pef_queue_event_work(struct slic_chip *slic)
+{
+	if (READ_ONCE(slic->pef_ready))
+		schedule_work(&slic->dtmf_work);
+}
+
+/*
+ * Handle delayed event actions.  Nothing in pef_handle_event() may issue a
+ * CSI command directly: the outbox is scanned from pef_cmd_read() as well,
+ * and a nested pef_cmd_write() would drain and discard the response the
+ * caller is waiting for.
+ */
 void pef_dtmf_work(struct work_struct *work)
 {
 	struct slic_chip *slic = container_of(work, struct slic_chip, dtmf_work);
 	bool on;
 
 	mutex_lock(&slic->lock);
+	if (slic->pef_cmd_err_ack) {
+		slic->pef_cmd_err_ack = false;
+		if (pef_cmd_write(slic, 0x0600e000, NULL, 0))
+			dev_warn(slic->dev,
+				 "PEF32001 command error ACK failed\n");
+	}
+	if (slic->pef_ring_trip) {
+		slic->pef_ring_trip = false;
+		if (!slic->ringing) {
+			int ret = pef_opmode_set(slic, slic->hook_offhook ?
+						 DXS_OPMODE_ACTIVE :
+						 DXS_OPMODE_STANDBY);
+
+			if (ret)
+				dev_warn(slic->dev,
+					 "PEF32001 ring-trip opmode failed: %d\n",
+					 ret);
+		}
+	}
 	on = slic->dtmf_want;
 	if (on != slic->dtmf_on) {
 		if (pef_dtmf_enable(slic, on)) {
@@ -55,11 +86,13 @@ void pef_dtmf_work(struct work_struct *work)
 void pef_handle_event(struct slic_chip *slic, const u32 *msg, size_t nwords)
 {
 	bool offhook;
-	u8 type = (msg[0] >> 24) & 0x1f;
-	u8 sub = (msg[0] >> 8) & 0xff;
-	u8 evt;
+	u8 sub, type, evt;
 
-	if (nwords < 1 || type != 9)
+	if (nwords < 1)
+		return;
+	type = (msg[0] >> 24) & 0x1f;
+	sub = (msg[0] >> 8) & 0xff;
+	if (type != 9)
 		return;
 
 	/*
@@ -67,11 +100,11 @@ void pef_handle_event(struct slic_chip *slic, const u32 *msg, size_t nwords)
 	 * command processing until the host acknowledges with 0x0600e000.
 	 */
 	if (sub == 0xe2) {
-		u32 ack = 0x0600e000;
-
 		dev_warn(slic->dev,
-			 "PEF32001 command error event %08x; ACK\n", msg[0]);
-		pef_cmd_write(slic, ack, NULL, 0);
+			 "PEF32001 command error event %08x; ACK queued\n",
+			 msg[0]);
+		slic->pef_cmd_err_ack = true;
+		pef_queue_event_work(slic);
 		return;
 	}
 
@@ -153,11 +186,11 @@ void pef_handle_event(struct slic_chip *slic, const u32 *msg, size_t nwords)
 		slic->ringing = false;
 		slic->ring_on = false;
 		cancel_delayed_work(&slic->ring_work);
-		pef_opmode_set(slic, DXS_OPMODE_ACTIVE);
+		slic->pef_ring_trip = true;
 	}
 	/* OEM enables the DTMF/CID receiver on off-hook and stops it on-hook. */
 	slic->dtmf_want = offhook;
-	schedule_work(&slic->dtmf_work);
+	pef_queue_event_work(slic);
 	wake_up_interruptible(&slic->hook_wait);
 	if (slic->hook_cb)
 		slic->hook_cb(slic->hook_data, offhook);
