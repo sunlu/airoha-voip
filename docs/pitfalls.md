@@ -250,3 +250,20 @@ Current interfaces are described in `docs/architecture.md` and
 - Fix: use `Configured`/`Exists` for status values; keep `Voice` and
   `Configuration` in `voip.po`.
 - Verify: menu shows `语音`/`配置`; status shows `策略路由 已配置`.
+
+## 20. DXS/PEF32001 PCM sample packing
+
+- Symptom: calls through the PEF32001 SLIC (Nokia XG-140G) have distorted
+  or screeching audio, while a single test tone can sound deceptively
+  clean.
+- Cause: the DXS highway packs capture and playback differently.  RX
+  carries each 16-bit sample byte-swapped, but playback expects the
+  samples in swapped pairs, not byte-swapped.  Feeding byte-swapped TX
+  turns multi-tone audio into a screech.
+- Fix: mark the PCM node with `airoha,pcm-big-endian` (or load
+  `an758x-pcm` with `big_endian_samples=1`).  The driver byte-swaps each
+  RX sample to canonical LE16 before OSLEC/FIFO and swaps TX sample pairs
+  after saving the OSLEC reference.  Le9641 boards (HG5582A) must leave it
+  disabled.
+- Verify: `dmesg | grep 'DXS packing=on'`; two-way speech is clear and
+  DTMF tones are free of screech.

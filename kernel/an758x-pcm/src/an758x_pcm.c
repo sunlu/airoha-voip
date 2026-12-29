@@ -39,6 +39,15 @@
  * was actually handed to the DMA is saved per descriptor and paired with
  * the RX frame from that same descriptor, which is the reference signal
  * OSLEC needs for the 2-wire hybrid echo.
+ *
+ * The DXS/PEF32001 highway packs capture and playback differently: RX
+ * carries each 16-bit sample byte-swapped, but playback expects the
+ * samples in swapped pairs, not byte-swapped.  Feeding byte-swapped TX
+ * turns multi-tone audio into a screech while leaving a single tone
+ * deceptively clean.  Boards using that SLIC select the packing with
+ * "airoha,pcm-big-endian" (or the big_endian_samples module parameter);
+ * RX is byte-swapped to canonical LE16 before OSLEC/FIFO and TX is
+ * pair-swapped after the OSLEC reference has been saved.
  */
 
 #include <linux/delay.h>
@@ -58,6 +67,7 @@
 #include <linux/sched.h>
 #include <linux/poll.h>
 #include <linux/proc_fs.h>
+#include <linux/property.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
@@ -159,6 +169,7 @@ struct an758x_pcm {
 
 	bool streaming;
 	bool tone_mode;
+	bool big_endian_samples;
 	unsigned int tone_phase;
 
 	struct kfifo tx_fifo;
@@ -211,6 +222,11 @@ static int lec_adaption_mode = PCM_EC_MODE;
 module_param(lec_adaption_mode, int, 0444);
 MODULE_PARM_DESC(lec_adaption_mode,
 		 "OSLEC mode bits: adaption=1 NLP=2 CNG=4 clip=8 tx_hpf=16 rx_hpf=32 disable=64");
+
+static int big_endian_samples = -1;
+module_param(big_endian_samples, int, 0644);
+MODULE_PARM_DESC(big_endian_samples,
+		 "DXS/PEF32001 PCM packing: RX byte-swap and TX sample-pair swap (-1: auto/DT, 0: off, 1: on)");
 
 static inline struct an758x_pcm_desc *pcm_tx_desc(struct an758x_pcm *pcm, int i)
 {
@@ -343,6 +359,52 @@ static void pcm_arm_rx(struct an758x_pcm *pcm, int i)
 	writel(1, pcm->base + PCM_RX_POLL);
 }
 
+static inline bool pcm_use_big_endian(const struct an758x_pcm *pcm)
+{
+	if (big_endian_samples >= 0)
+		return !!big_endian_samples;
+	return pcm->big_endian_samples;
+}
+
+/*
+ * DXS/PEF32001 capture carries each 16-bit sample byte-swapped.  Swap the
+ * two bytes of every sample before energy measurement, OSLEC and the RX
+ * FIFO so the rest of the stack sees canonical little-endian s16 data.
+ */
+static void pcm_rx_dma_fixup(struct an758x_pcm *pcm, u8 *frame)
+{
+	int i;
+
+	if (!pcm_use_big_endian(pcm))
+		return;
+	for (i = 0; i < PCM_FRAME_SIZE; i += 2) {
+		u8 tmp = frame[i];
+
+		frame[i] = frame[i + 1];
+		frame[i + 1] = tmp;
+	}
+}
+
+/*
+ * DXS/PEF32001 playback expects the 16-bit samples in swapped pairs rather
+ * than byte-swapped.  Apply this only to the DMA buffer, after the
+ * canonical TX frame has been saved as the OSLEC reference.
+ */
+static void pcm_tx_dma_prepare(struct an758x_pcm *pcm, u8 *frame)
+{
+	u16 *samples = (u16 *)frame;
+	int i;
+
+	if (!pcm_use_big_endian(pcm))
+		return;
+	for (i = 0; i < PCM_SAMPLE_SIZE; i += 2) {
+		u16 tmp = samples[i];
+
+		samples[i] = samples[i + 1];
+		samples[i + 1] = tmp;
+	}
+}
+
 static void pcm_stop(struct an758x_pcm *pcm);
 static int pcm_start(struct an758x_pcm *pcm, bool loopback, bool pattern_tx);
 
@@ -377,6 +439,8 @@ static void pcm_process(struct an758x_pcm *pcm)
 			u8 *frame = pcm_rx_buf(pcm, j);
 			int ch, i;
 
+			pcm_rx_dma_fixup(pcm, frame);
+
 			for (ch = 0; ch < PCM_CHANNELS; ch++) {
 				s16 *s = (s16 *)(frame + ch * PCM_FRAME_SIZE);
 				u32 energy = 0;
@@ -409,6 +473,14 @@ static void pcm_process(struct an758x_pcm *pcm)
 			}
 
 			pcm->rx_done++;
+			if (kfifo_avail(&pcm->rx_fifo) < PCM_FRAME_SIZE) {
+				u8 discard[PCM_FRAME_SIZE];
+
+				if (kfifo_out(&pcm->rx_fifo, discard,
+					      PCM_FRAME_SIZE) != PCM_FRAME_SIZE)
+					kfifo_reset(&pcm->rx_fifo);
+				pcm->rx_overruns++;
+			}
 			if (kfifo_in(&pcm->rx_fifo, frame + PCM_CH_OFFSET,
 				     PCM_FRAME_SIZE) < PCM_FRAME_SIZE)
 				pcm->rx_overruns++;
@@ -437,6 +509,7 @@ static void pcm_process(struct an758x_pcm *pcm)
 			for (i = 0; i < PCM_SAMPLE_SIZE; i++)
 				pcm->tx_desc_ref[j][i] =
 					get_unaligned_le16(buf + i * 2);
+			pcm_tx_dma_prepare(pcm, buf);
 
 			tx->status = PCM_DESC_OWN | PCM_SAMPLE_SIZE |
 				      (tx->status & 0x7ffffc00u);
@@ -654,6 +727,8 @@ static int pcm_tone_test(struct an758x_pcm *pcm, bool loopback)
 
 			if (!(READ_ONCE(tx->status) & PCM_DESC_OWN)) {
 				pcm_fill_tone(pcm, j);
+				pcm_tx_dma_prepare(pcm,
+						   pcm_tx_buf(pcm, j) + PCM_CH_OFFSET);
 				tx->status = PCM_DESC_OWN | PCM_SAMPLE_SIZE;
 				dma_wmb();
 				writel(1, pcm->base + PCM_TX_POLL);
@@ -1040,6 +1115,8 @@ static int an758x_pcm_probe(struct platform_device *pdev)
 	if (IS_ERR(pcm->base))
 		return PTR_ERR(pcm->base);
 
+	pcm->big_endian_samples = device_property_read_bool(&pdev->dev,
+							    "airoha,pcm-big-endian");
 	if (pdev->dev.of_node) {
 		pcm->chip_scu = syscon_regmap_lookup_by_phandle(
 			pdev->dev.of_node, "airoha,chip-scu");
@@ -1110,10 +1187,11 @@ static int an758x_pcm_probe(struct platform_device *pdev)
 		dev_warn(&pdev->dev, "failed to register SLIC PCM provider\n");
 	proc_create(DRV_NAME, 0644, NULL, &pcm_proc_ops);
 	dev_info(&pdev->dev,
-		 "AN758x PCM ready for fxs-core, irq=%d, refill=%s, OSLEC=%s\n",
+		 "AN758x PCM ready for fxs-core, irq=%d, refill=%s, OSLEC=%s, DXS packing=%s\n",
 		 pcm->irq,
 		 pcm->irq >= 0 ? "irq" : "kthread-poll",
-		 READ_ONCE(lec_enable) ? "on" : "off");
+		 READ_ONCE(lec_enable) ? "on" : "off",
+		 pcm_use_big_endian(pcm) ? "on" : "off");
 	return 0;
 }
 
