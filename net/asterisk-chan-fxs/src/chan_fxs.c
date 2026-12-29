@@ -165,6 +165,20 @@ static void apply_alc(struct fxs_pvt *p, int enable)
 			  enable, strerror(errno));
 }
 
+static int fxs_ioctl_check(struct fxs_pvt *p, unsigned long req, void *arg,
+			   const char *what)
+{
+	int ret;
+
+	if (p->ctl_fd < 0)
+		return -ENODEV;
+	ret = ioctl(p->ctl_fd, req, arg);
+	if (ret < 0)
+		ast_log(LOG_WARNING, "FXS: %s failed: %s\n", what,
+			strerror(errno));
+	return ret;
+}
+
 static void add_dialtone_notch(struct fxs_pvt *p, unsigned int freq)
 {
 	struct fxs_notch *notch;
@@ -475,7 +489,11 @@ static void fxs_start_outgoing(struct fxs_pvt *p)
 	 * thread takes the same lock, so it cannot observe the new channel
 	 * before the SLIC is in the active state.
 	 */
-	ioctl(p->ctl_fd, FXS_IOC_SET_ACTIVE, &on);
+	if (fxs_ioctl_check(p, FXS_IOC_SET_ACTIVE, &on, "activate line") < 0) {
+		ast_mutex_unlock(&p->lock);
+		ast_hangup(chan);
+		return;
+	}
 	p->owner = chan;
 	__atomic_store_n(&p->dialing, 1, __ATOMIC_RELAXED);
 	__atomic_store_n(&p->collecting, 1, __ATOMIC_RELAXED);
@@ -573,10 +591,18 @@ static void *fxs_monitor_thread(void *data)
 
 		if (answer) {
 			int off = 0, on = 1;
+			int fail = 0;
 
-			ioctl(p->ctl_fd, FXS_IOC_SET_RING, &off);
-			ioctl(p->ctl_fd, FXS_IOC_SET_ACTIVE, &on);
-			if (fxs_start_audio(chan)) {
+			if (fxs_ioctl_check(p, FXS_IOC_SET_RING, &off,
+					    "stop ringing") < 0)
+				fail = 1;
+			if (fxs_ioctl_check(p, FXS_IOC_SET_ACTIVE, &on,
+					    "activate line") < 0)
+				fail = 1;
+			if (fail) {
+				ast_log(LOG_ERROR, "FXS: cannot answer call on SLIC\n");
+				ast_softhangup(chan, AST_SOFTHANGUP_DEV);
+			} else if (fxs_start_audio(chan)) {
 				ast_log(LOG_ERROR, "FXS: cannot start audio on FXS answer\n");
 				ast_softhangup(chan, AST_SOFTHANGUP_DEV);
 			} else {
@@ -590,8 +616,10 @@ static void *fxs_monitor_thread(void *data)
 		if (hangup) {
 			int off = 0, idle = 0;
 
-			ioctl(p->ctl_fd, FXS_IOC_SET_RING, &off);
-			ioctl(p->ctl_fd, FXS_IOC_SET_ACTIVE, &idle);
+			fxs_ioctl_check(p, FXS_IOC_SET_RING, &off,
+					"stop ringing");
+			fxs_ioctl_check(p, FXS_IOC_SET_ACTIVE, &idle,
+					"deactivate line");
 			ast_log(LOG_NOTICE, "FXS: went onhook\n");
 			ast_softhangup(chan, AST_SOFTHANGUP_EXPLICIT);
 		}
@@ -638,10 +666,22 @@ static struct ast_channel *fxs_requester(const char *type,
 	 */
 	offhook = pvt->hook;
 	if (offhook) {
-		ioctl(pvt->ctl_fd, FXS_IOC_SET_ACTIVE, &on);
+		if (fxs_ioctl_check(pvt, FXS_IOC_SET_ACTIVE, &on,
+				    "activate line") < 0) {
+			ast_mutex_unlock(&pvt->lock);
+			ast_hangup(chan);
+			*cause = AST_CAUSE_CONGESTION;
+			return NULL;
+		}
 		pvt->incoming_ringing = 0;
 	} else {
-		ioctl(pvt->ctl_fd, FXS_IOC_SET_RING, &on);
+		if (fxs_ioctl_check(pvt, FXS_IOC_SET_RING, &on,
+				    "start ringing") < 0) {
+			ast_mutex_unlock(&pvt->lock);
+			ast_hangup(chan);
+			*cause = AST_CAUSE_CONGESTION;
+			return NULL;
+		}
 		pvt->incoming_ringing = 1;
 	}
 	pvt->owner = chan;
@@ -677,8 +717,9 @@ static int fxs_hangup(struct ast_channel *chan)
 	current = (p->owner == chan);
 	if (current || !p->owner) {
 		fxs_stop_audio_locked(p, chan);
-		ioctl(p->ctl_fd, FXS_IOC_SET_RING, &off);
-		ioctl(p->ctl_fd, FXS_IOC_SET_ACTIVE, &idle);
+		fxs_ioctl_check(p, FXS_IOC_SET_RING, &off, "stop ringing");
+		fxs_ioctl_check(p, FXS_IOC_SET_ACTIVE, &idle,
+				"deactivate line");
 		p->owner = NULL;
 		__atomic_store_n(&p->dialing, 0, __ATOMIC_RELAXED);
 		__atomic_store_n(&p->collecting, 0, __ATOMIC_RELAXED);
@@ -864,8 +905,16 @@ static int fxs_write(struct ast_channel *chan, struct ast_frame *f)
 		} else {
 			n = write(p->pcm_fd, f->data.ptr, f->datalen);
 		}
-		if (n < 0 && errno != EAGAIN)
-			ret = -1;
+		if (n < 0) {
+			if (errno != EAGAIN) {
+				ast_debug(3, "FXS: PCM write failed: %s\n",
+					  strerror(errno));
+				ret = -1;
+			}
+		} else if ((size_t)n != (size_t)f->datalen) {
+			ast_debug(5, "FXS: PCM short write %zd/%zu bytes\n",
+				  n, (size_t)f->datalen);
+		}
 	}
 	ast_mutex_unlock(&p->lock);
 	return ret;

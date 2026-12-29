@@ -180,7 +180,7 @@ static int pef_hw_init(struct slic_chip *slic)
 
 	ret = pef_bbd_load(slic);
 	if (ret)
-		return ret;
+		dev_warn(slic->dev, "PEF32001 BBD load failed: %d\n", ret);
 
 	ret = pef_calibrate(slic);
 	if (ret)

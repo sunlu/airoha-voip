@@ -504,7 +504,7 @@ int pef_read_fw_version(struct slic_chip *slic)
 			  DXS_FW_SYS_VERS_ECMD, DXS_FW_SYS_VERS_LEN);
 	u32 resp[4] = { 0, 0, 0, 0 };
 	u8 b[16];
-	u8 dev, maj, min, hf;
+	u8 raw_dev, dev, maj, min, hf;
 	int ret;
 
 	ret = pef_cmd_read(slic, hdr, resp, ARRAY_SIZE(resp));
@@ -519,13 +519,14 @@ int pef_read_fw_version(struct slic_chip *slic)
 	memcpy(b, resp, sizeof(b));
 
 	/* Vendor DXS_ReadFwVersion: device id is byte 4, version bytes 9-11. */
-	dev = b[4] & 0x1f;
+	raw_dev = b[4];
+	dev = raw_dev & 0x1f;
 	maj = b[11];
 	min = b[10];
 	hf = b[9];
-	if (!dev || dev == 0xff) {
+	if (!dev || raw_dev == 0xff) {
 		dev_warn(slic->dev, "PEF32001 invalid device id %02x; continuing\n",
-			 dev);
+			 raw_dev);
 		slic->rcn = 0x0c;
 		slic->pcn = 0;
 		return 0;

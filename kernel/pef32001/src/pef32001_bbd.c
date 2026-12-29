@@ -45,6 +45,7 @@ static int pef_bbd_cram(struct slic_chip *slic, u8 dest, const u8 *data,
 	size_t pos = 0, words;
 	u16 offset;
 	u32 hdr;
+	int ret;
 
 	if (len < 4 || ((len - 4) & 1))
 		return -EINVAL;
@@ -73,8 +74,9 @@ static int pef_bbd_cram(struct slic_chip *slic, u8 dest, const u8 *data,
 		cmdbuf[5] = ((block_offset & 7) << 5) | nwords;
 		memcpy(cmdbuf + 6, data + 2 + pos * 2, nwords * 2);
 
-		if (pef_mbx_write_bytes(slic, cmdbuf, 4 + msg_len))
-			return -EIO;
+		ret = pef_mbx_write_bytes(slic, cmdbuf, 4 + msg_len);
+		if (ret)
+			return ret;
 
 		pos += nwords;
 		words -= nwords;
@@ -165,39 +167,54 @@ static int pef_bbd_apply(struct slic_chip *slic, const u8 *bbd, size_t size)
 {
 	const u8 *data;
 	size_t len;
-	int ret;
+	int ret, first_err = 0;
 
 	ret = pef_bbd_find(bbd, size, BBD_TAG_CRAM, 0, &data, &len);
 	if (!ret)
 		ret = pef_bbd_cram(slic, 0, data, len);
-	if (ret)
+	if (ret) {
 		dev_warn(slic->dev, "PEF32001 CRAM BBD failed: %d\n", ret);
+		if (!first_err)
+			first_err = ret;
+	}
 
 	ret = pef_bbd_find(bbd, size, BBD_TAG_CRAM2, 0, &data, &len);
 	if (!ret)
 		ret = pef_bbd_cram(slic, 1, data, len);
-	if (ret)
+	if (ret) {
 		dev_warn(slic->dev, "PEF32001 CRAM2 BBD failed: %d\n", ret);
+		if (!first_err)
+			first_err = ret;
+	}
 
 	ret = pef_bbd_find(bbd, size, BBD_TAG_RING, 0, &data, &len);
 	if (!ret && len >= DXS_SDD_RING_CFG_LEN)
 		ret = pef_bbd_ring(slic, data);
-	if (ret)
+	if (ret) {
 		dev_warn(slic->dev, "PEF32001 ring BBD failed: %d\n", ret);
+		if (!first_err)
+			first_err = ret;
+	}
 
 	ret = pef_bbd_find(bbd, size, BBD_TAG_BASIC, 0, &data, &len);
 	if (!ret && len >= DXS_SDD_BASIC_CFG_LEN)
 		ret = pef_bbd_basic(slic, data);
-	if (ret)
+	if (ret) {
 		dev_warn(slic->dev, "PEF32001 basic BBD failed: %d\n", ret);
+		if (!first_err)
+			first_err = ret;
+	}
 
 	ret = pef_bbd_find(bbd, size, BBD_TAG_DCDC, 0, &data, &len);
 	if (!ret && len >= DXS_SDD_DCDC_CFG_LEN)
 		ret = pef_bbd_dcdc(slic, data);
-	if (ret)
+	if (ret) {
 		dev_warn(slic->dev, "PEF32001 DC/DC BBD failed: %d\n", ret);
+		if (!first_err)
+			first_err = ret;
+	}
 
-	return 0;
+	return first_err;
 }
 
 int pef_bbd_load(struct slic_chip *slic)

@@ -7,9 +7,6 @@
 
 struct an758x_csi;
 
-struct an758x_csi *an758x_csi_get(struct device *dev, const char *name);
-void an758x_csi_put(struct an758x_csi *csi);
-
 int an758x_csi_enable(struct an758x_csi *csi);
 int an758x_csi_reset(struct an758x_csi *csi);
 int an758x_csi_write(struct an758x_csi *csi, u8 cmd0, u8 cmd1,

@@ -906,7 +906,7 @@ reload_network() {
 
 status() {
     local service_enabled protocol test_mode asterisk_running active_calls
-    local net_enabled net_mode net_vlan net_mtu net_priority net_dev net_iface net_state net_ip net_ip_addr net_gw net_mac net_rule
+    local net_enabled net_mode net_vlan net_mtu net_priority net_dev net_iface net_state net_ip net_ip_addr net_gw net_mac net_rule net_table
     local sip_configured sip_registrar sip_proxy sip_user sip_transport
     local sip_registration sip_registration_detail sip_endpoint
     local fxs_line fxs_hook fxs_state pcm_present fxs_device pcm_channel terminal_id line regline trans_line carrier

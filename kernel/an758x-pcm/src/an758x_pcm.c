@@ -939,7 +939,8 @@ static int pcm_tone_test(struct an758x_pcm *pcm, bool loopback)
 				pcm_fill_tone(pcm, j);
 				pcm_tx_dma_prepare(pcm,
 						   pcm_tx_buf(pcm, j) + PCM_CH_OFFSET);
-				tx->status = PCM_DESC_OWN | PCM_SAMPLE_SIZE;
+				tx->status = PCM_DESC_OWN | PCM_SAMPLE_SIZE |
+					     (tx->status & 0x7ffffc00u);
 				dma_wmb();
 				writel(1, pcm->base + PCM_TX_POLL);
 			}
@@ -1331,8 +1332,10 @@ static int an758x_pcm_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	ret = kfifo_alloc(&pcm->rx_fifo, PCM_FIFO_SIZE, GFP_KERNEL);
-	if (ret)
+	if (ret) {
+		kfifo_free(&pcm->tx_fifo);
 		return ret;
+	}
 	pcm->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(pcm->base))
 		return PTR_ERR(pcm->base);

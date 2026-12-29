@@ -324,39 +324,6 @@ out:
 }
 EXPORT_SYMBOL_GPL(an758x_csi_reset);
 
-struct an758x_csi *an758x_csi_get(struct device *dev, const char *name)
-{
-	struct platform_device *pdev;
-	struct an758x_csi *csi;
-
-	if (!dev || !name)
-		return ERR_PTR(-EINVAL);
-
-	pdev = to_platform_device(dev);
-	csi = devm_kzalloc(dev, sizeof(*csi), GFP_KERNEL);
-	if (!csi)
-		return ERR_PTR(-ENOMEM);
-
-	csi->dev = dev;
-	mutex_init(&csi->lock);
-	csi->base = devm_platform_ioremap_resource_byname(pdev, name);
-	if (IS_ERR(csi->base))
-		return ERR_CAST(csi->base);
-
-	if (!try_module_get(THIS_MODULE))
-		return ERR_PTR(-ENODEV);
-
-	return csi;
-}
-EXPORT_SYMBOL_GPL(an758x_csi_get);
-
-void an758x_csi_put(struct an758x_csi *csi)
-{
-	if (csi)
-		module_put(THIS_MODULE);
-}
-EXPORT_SYMBOL_GPL(an758x_csi_put);
-
 static int an758x_csi_bus_read(void *priv, u32 addr, void *buf, size_t len)
 {
 	bool no_dummy = addr & BIT(31);

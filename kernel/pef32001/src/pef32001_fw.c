@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/delay.h>
-#include <linux/irqflags.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/string.h>
@@ -158,7 +157,6 @@ int pef_fw_download(struct slic_chip *slic)
 	u8 ver[16] = { 0 };
 	size_t i;
 	u32 off, len;
-	unsigned long flags;
 	int img, ret;
 
 	if (fw_len < 0x2c)
@@ -215,17 +213,20 @@ int pef_fw_download(struct slic_chip *slic)
 	msleep(200);
 
 	/*
-	 * OEM DXS_DwldPatch() disables interrupts for the whole patch
-	 * download so the bootloader sees a continuous byte stream.
+	 * Keep each CSI transfer IRQ-atomic (transport handles that) and hold
+	 * slic->lock so no other DXS command can interleave into the patch
+	 * stream.  Do not disable interrupts for the whole image: the boot
+	 * loader tolerates gaps between mailbox writes and a v1.1 image would
+	 * otherwise stall the CPU for hundreds of milliseconds.
 	 */
-	local_irq_save(flags);
+	mutex_lock(&slic->lock);
 	for (i = 0; i + 4 <= len; i += 4) {
 		ret = slic_transport_write(slic->transport, DXS_HOST_DATA,
 					   fw + off + i, 4);
 		if (ret)
 			break;
 	}
-	local_irq_restore(flags);
+	mutex_unlock(&slic->lock);
 
 	if (ret)
 		return ret;

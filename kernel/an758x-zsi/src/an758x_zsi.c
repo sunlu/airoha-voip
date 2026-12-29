@@ -235,32 +235,6 @@ out:
 }
 EXPORT_SYMBOL_GPL(an758x_zsi_write_reg);
 
-struct an758x_zsi *an758x_zsi_get(struct device *dev, const char *phandle)
-{
-	struct device_node *np;
-	struct platform_device *pdev;
-	struct an758x_zsi *zsi = NULL;
-
-	if (dev && dev->of_node) {
-		np = of_parse_phandle(dev->of_node, phandle, 0);
-		if (np) {
-			pdev = of_find_device_by_node(np);
-			of_node_put(np);
-			if (pdev)
-				zsi = platform_get_drvdata(pdev);
-		}
-	}
-	if (!zsi)
-		zsi = zsi_dbg;
-	return zsi;
-}
-EXPORT_SYMBOL_GPL(an758x_zsi_get);
-
-void an758x_zsi_put(struct an758x_zsi *zsi)
-{
-}
-EXPORT_SYMBOL_GPL(an758x_zsi_put);
-
 static int zsi_hw_init(struct an758x_zsi *zsi)
 {
 	int ret;
